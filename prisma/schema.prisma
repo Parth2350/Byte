@@ -1,0 +1,480 @@
+// ──────────────────────────────────────────────────────────────
+//  BYTE — Prisma schema (PostgreSQL)
+//  Run:  npx prisma db push   (or)   npx prisma migrate dev
+// ──────────────────────────────────────────────────────────────
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────── ENUMS ───────────────────────────
+
+enum Role {
+  SUPER_ADMIN
+  ADMIN
+  JUDGE
+  MENTOR
+  PARTICIPANT
+  TEAM_LEADER
+}
+
+enum RegistrationType {
+  INDIVIDUAL
+  DUO
+  TEAM
+}
+
+enum ParticipantStatus {
+  WAITING // solo/duo waiting to be matched
+  PENDING_CONFIRMATION // part of a suggested team awaiting member confirmation
+  TEAMED // in an approved team
+}
+
+enum TeamStatus {
+  SUGGESTED // created by the matching engine, awaiting admin review
+  PENDING_CONFIRMATION // admin approved, awaiting member accept/reject
+  APPROVED // all members accepted — official team
+  REJECTED // a member rejected — returned to pool for re-match
+  DISBANDED
+}
+
+enum RequestStatus {
+  SUGGESTED
+  APPROVED
+  REJECTED
+  COMPLETED
+}
+
+enum MemberResponse {
+  PENDING
+  ACCEPTED
+  REJECTED
+}
+
+enum ExperienceLevel {
+  BEGINNER
+  INTERMEDIATE
+  ADVANCED
+  EXPERT
+}
+
+enum Domain {
+  AI
+  WEB
+  APP
+  CYBER
+  CLOUD
+  BLOCKCHAIN
+  UIUX
+}
+
+enum SubmissionStatus {
+  DRAFT
+  SUBMITTED
+  UNDER_REVIEW
+  QUALIFIED
+  REJECTED
+  WINNER
+}
+
+enum NotificationType {
+  INFO
+  TEAM_MATCH
+  TEAM_APPROVED
+  TEAM_REJECTED
+  SUBMISSION
+  WINNER
+  SYSTEM
+}
+
+enum SponsorTier {
+  TITLE
+  PLATINUM
+  GOLD
+  SILVER
+  COMMUNITY
+}
+
+enum Audience {
+  ALL
+  PARTICIPANTS
+  JUDGES
+  MENTORS
+}
+
+enum EventType {
+  ROUND
+  CEREMONY
+  WORKSHOP
+  DEADLINE
+}
+
+enum ByteCoinReason {
+  REGISTER
+  PROFILE_COMPLETE
+  REFERRAL
+  SOCIAL_SHARE
+  WORKSHOP
+  MARKETING_TASK
+  SUBMISSION
+  ADMIN_ADJUST
+  REDEEM
+}
+
+// ─────────────────────────── USERS ───────────────────────────
+
+model User {
+  id       String  @id @default(cuid())
+  email    String  @unique
+  name     String
+  password String? // bcrypt hash (null for OAuth-only users)
+  phone    String?
+  role     Role    @default(PARTICIPANT)
+  image    String?
+
+  // Academic / profile
+  college    String?
+  branch     String?
+  year       String?
+  bio        String?
+  experience ExperienceLevel @default(BEGINNER)
+
+  // Links
+  githubUrl    String?
+  linkedinUrl  String?
+  portfolioUrl String?
+  resumeUrl    String?
+
+  // Matching attributes
+  skills       String[]          @default([])
+  interests    String[]          @default([])
+  domain       Domain?
+  availability String? // e.g. "Weekends", "Full-time", "Evenings"
+
+  // Hackathon participation
+  registrationType  RegistrationType  @default(INDIVIDUAL)
+  participantStatus ParticipantStatus @default(WAITING)
+  profileComplete   Boolean           @default(false)
+
+  // ByteCoins
+  byteCoins Int @default(0)
+
+  // Referrals
+  referralCode String  @unique @default(cuid())
+  referredById String?
+  referredBy   User?   @relation("Referrals", fields: [referredById], references: [id])
+  referrals    User[]  @relation("Referrals")
+
+  // Registration grouping (duo/team members who signed up together)
+  registrationId String?
+  registration   Registration? @relation(fields: [registrationId], references: [id])
+
+  // Team membership
+  teamId String?
+  team   Team?   @relation("TeamMembers", fields: [teamId], references: [id])
+
+  // Relations
+  ledTeams        Team[]           @relation("TeamLeader")
+  reviewedReqs    TeamRequest[]    @relation("ReviewedBy")
+  invitations     TeamInvitation[]
+  notifications   Notification[]
+  byteTxns        ByteCoinTxn[]
+  scoresGiven     Score[]          @relation("JudgeScores")
+  judgeProfile    Judge?
+  mentorProfile   Mentor?
+  announcements   Announcement[]
+  auditLogs       AuditLog[]       @relation("Actor")
+
+  emailVerified DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([participantStatus])
+  @@index([role])
+}
+
+// ─────────────────────── REGISTRATIONS ────────────────────────
+
+model Registration {
+  id              String           @id @default(cuid())
+  type            RegistrationType @default(INDIVIDUAL)
+  preferredDomain Domain?
+  note            String?
+  members         User[]
+  createdAt       DateTime         @default(now())
+}
+
+// ──────────────────────────── TEAMS ───────────────────────────
+
+model Team {
+  id                 String     @id @default(cuid())
+  name               String
+  status             TeamStatus @default(SUGGESTED)
+  compatibilityScore Float      @default(0)
+  domain             Domain?
+
+  leaderId String
+  leader   User   @relation("TeamLeader", fields: [leaderId], references: [id])
+
+  members     User[]           @relation("TeamMembers")
+  request     TeamRequest?
+  invitations TeamInvitation[]
+  project     Project?
+  sessions    MentorSession[]
+
+  createdAt  DateTime  @default(now())
+  approvedAt DateTime?
+
+  @@index([status])
+}
+
+/// A match suggestion produced by the engine, awaiting admin review.
+model TeamRequest {
+  id     String        @id @default(cuid())
+  status RequestStatus @default(SUGGESTED)
+  score  Float         @default(0)
+
+  /// JSON breakdown of each candidate's compatibility (name + %).
+  candidateMeta Json?
+
+  teamId String @unique
+  team   Team   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  reviewedById String?
+  reviewedBy   User?   @relation("ReviewedBy", fields: [reviewedById], references: [id])
+
+  createdAt  DateTime  @default(now())
+  reviewedAt DateTime?
+
+  @@index([status])
+}
+
+/// Per-member confirmation after an admin approves a suggested team.
+model TeamInvitation {
+  id          String         @id @default(cuid())
+  response    MemberResponse @default(PENDING)
+  score       Float          @default(0)
+  respondedAt DateTime?
+  createdAt   DateTime       @default(now())
+
+  teamId String
+  team   Team   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, userId])
+}
+
+// ─────────────────────────── PROJECTS ─────────────────────────
+
+model Project {
+  id               String           @id @default(cuid())
+  name             String
+  description      String?
+  problemStatement String?
+  domain           Domain?
+  techStack        String[]         @default([])
+  githubUrl        String?
+  demoUrl          String?
+  presentationUrl  String?
+  videoUrl         String?
+  status           SubmissionStatus @default(DRAFT)
+
+  teamId String  @unique
+  team   Team    @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  scores      Score[]
+  submissions Submission[]
+  judges      Judge[]      @relation("JudgeAssignments")
+
+  createdAt   DateTime  @default(now())
+  submittedAt DateTime?
+  updatedAt   DateTime  @updatedAt
+
+  @@index([status])
+}
+
+model Submission {
+  id          String           @id @default(cuid())
+  status      SubmissionStatus @default(SUBMITTED)
+  note        String?
+  submittedAt DateTime         @default(now())
+
+  projectId String
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}
+
+model Score {
+  id           String  @id @default(cuid())
+  innovation   Int     @default(0) // 0-10
+  technical    Int     @default(0)
+  uiux         Int     @default(0)
+  scalability  Int     @default(0)
+  impact       Int     @default(0)
+  presentation Int     @default(0)
+  total        Float   @default(0) // 0-100
+  feedback     String?
+
+  projectId String
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  judgeId   String
+  judge     User    @relation("JudgeScores", fields: [judgeId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@unique([projectId, judgeId])
+}
+
+// ───────────────────── JUDGES & MENTORS ───────────────────────
+
+model Judge {
+  id           String    @id @default(cuid())
+  organization String?
+  expertise    String[]  @default([])
+  bio          String?
+
+  userId String  @unique
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  projects Project[] @relation("JudgeAssignments")
+}
+
+model Mentor {
+  id           String   @id @default(cuid())
+  organization String?
+  expertise    String[] @default([])
+  bio          String?
+
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  sessions MentorSession[]
+}
+
+model MentorSession {
+  id           String   @id @default(cuid())
+  scheduledAt  DateTime
+  durationMins Int      @default(30)
+  notes        String?
+  status       String   @default("SCHEDULED")
+  createdAt    DateTime @default(now())
+
+  mentorId String
+  mentor   Mentor  @relation(fields: [mentorId], references: [id], onDelete: Cascade)
+  teamId   String?
+  team     Team?   @relation(fields: [teamId], references: [id])
+}
+
+// ───────────────────── CONTENT / EVENT ────────────────────────
+
+model Sponsor {
+  id         String      @id @default(cuid())
+  name       String
+  tier       SponsorTier @default(GOLD)
+  logoUrl    String
+  websiteUrl String?
+  order      Int         @default(0)
+  active     Boolean     @default(true)
+  createdAt  DateTime    @default(now())
+}
+
+model Announcement {
+  id        String   @id @default(cuid())
+  title     String
+  body      String
+  audience  Audience @default(ALL)
+  pinned    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  authorId String?
+  author   User?   @relation(fields: [authorId], references: [id])
+}
+
+model Notification {
+  id        String           @id @default(cuid())
+  type      NotificationType @default(INFO)
+  title     String
+  message   String
+  link      String?
+  read      Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, read])
+}
+
+model Event {
+  id          String    @id @default(cuid())
+  title       String
+  description String?
+  type        EventType @default(ROUND)
+  startsAt    DateTime?
+  endsAt      DateTime?
+  order       Int       @default(0)
+}
+
+model FAQ {
+  id       String  @id @default(cuid())
+  question String
+  answer   String
+  order    Int     @default(0)
+  active   Boolean @default(true)
+}
+
+model Gallery {
+  id       String  @id @default(cuid())
+  title    String?
+  imageUrl String
+  caption  String?
+  order    Int     @default(0)
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  action    String
+  entity    String
+  entityId  String?
+  meta      Json?
+  createdAt DateTime @default(now())
+
+  actorId String?
+  actor   User?   @relation("Actor", fields: [actorId], references: [id])
+
+  @@index([entity])
+}
+
+// ──────────────────────── BYTECOINS ───────────────────────────
+
+model ByteCoinTxn {
+  id           String         @id @default(cuid())
+  amount       Int // positive = earned, negative = spent
+  reason       ByteCoinReason
+  description  String?
+  balanceAfter Int
+  createdAt    DateTime       @default(now())
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ──────────────────── CONTACT MESSAGES ────────────────────────
+
+model ContactMessage {
+  id        String   @id @default(cuid())
+  name      String
+  email     String
+  message   String
+  handled   Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([handled])
+}
